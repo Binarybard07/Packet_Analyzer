@@ -85,6 +85,13 @@ bool PcapReader::readNextPacket(RawPacket& packet) {
         packet.header.orig_len = maybeSwap32(packet.header.orig_len);
     }
     
+    // Sanity check on packet length
+    if (packet.header.incl_len > global_header_.snaplen || 
+        packet.header.incl_len > 65535) {
+        std::cerr << "Error: Invalid packet length: " << packet.header.incl_len << std::endl;
+        return false;
+    }
+    
     // Read the packet data
     packet.data.resize(packet.header.incl_len);
     file_.read(reinterpret_cast<char*>(packet.data.data()), packet.header.incl_len);
