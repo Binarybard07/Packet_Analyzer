@@ -166,4 +166,69 @@ bool PacketParser::parseTCP(const uint8_t* data, size_t len,
     return true;
 }
 
+bool PacketParser::parseUDP(const uint8_t* data, size_t len, 
+                             ParsedPacket& parsed, size_t& offset) {
+    // UDP header is always 8 bytes
+    constexpr size_t UDP_HEADER_LEN = 8;
+    
+    if (len < offset + UDP_HEADER_LEN) {
+        return false;
+    }
+    
+    const uint8_t* udp_data = data + offset;
+    
+    // Source port (bytes 0-1)
+    parsed.src_port = ntohs(*reinterpret_cast<const uint16_t*>(udp_data));
+    
+    // Destination port (bytes 2-3)
+    parsed.dest_port = ntohs(*reinterpret_cast<const uint16_t*>(udp_data + 2));
+    
+    parsed.has_udp = true;
+    offset += UDP_HEADER_LEN;
+    
+    return true;
+}
+
+std::string PacketParser::macToString(const uint8_t* mac) {
+    std::ostringstream ss;
+    ss << std::hex << std::setfill('0');
+    for (int i = 0; i < 6; i++) {
+        if (i > 0) ss << ":";
+        ss << std::setw(2) << static_cast<int>(mac[i]);
+    }
+    return ss.str();
+}
+
+std::string PacketParser::ipToString(uint32_t ip) {
+    // IP is stored in network byte order (big-endian)
+    // We need to extract each byte
+    std::ostringstream ss;
+    ss << ((ip >> 0) & 0xFF) << "."
+       << ((ip >> 8) & 0xFF) << "."
+       << ((ip >> 16) & 0xFF) << "."
+       << ((ip >> 24) & 0xFF);
+    return ss.str();
+}
+
+std::string PacketParser::protocolToString(uint8_t protocol) {
+    switch (protocol) {
+        case Protocol::ICMP: return "ICMP";
+        case Protocol::TCP:  return "TCP";
+        case Protocol::UDP:  return "UDP";
+        default: return "Unknown(" + std::to_string(protocol) + ")";
+    }
+}
+
+std::string PacketParser::tcpFlagsToString(uint8_t flags) {
+    std::string result;
+    if (flags & TCPFlags::SYN) result += "SYN ";
+    if (flags & TCPFlags::ACK) result += "ACK ";
+    if (flags & TCPFlags::FIN) result += "FIN ";
+    if (flags & TCPFlags::RST) result += "RST ";
+    if (flags & TCPFlags::PSH) result += "PSH ";
+    if (flags & TCPFlags::URG) result += "URG ";
+    if (!result.empty()) result.pop_back();  // Remove trailing space
+    return result.empty() ? "none" : result;
+}
+
 } // namespace PacketAnalyzer
