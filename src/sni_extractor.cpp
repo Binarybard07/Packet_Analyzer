@@ -204,5 +204,99 @@ std::optional<std::string> HTTPHostExtractor::extract(const uint8_t* payload, si
 
 // ============================================================================
 // DNS Extractor Implementation
+// ============================================================================
+
+bool DNSExtractor::isDNSQuery(const uint8_t* payload, size_t length) {
+    // Minimum DNS header is 12 bytes
+    if (length < 12) return false;
+    
+    // Check QR bit (byte 2, bit 7) - should be 0 for query
+    uint8_t flags = payload[2];
+    if (flags & 0x80) return false;  // This is a response, not a query
+    
+    // Check QDCOUNT (bytes 4-5) - should be > 0
+    uint16_t qdcount = (static_cast<uint16_t>(payload[4]) << 8) | payload[5];
+    if (qdcount == 0) return false;
+    
+    return true;
+}
+
+std::optional<std::string> DNSExtractor::extractQuery(const uint8_t* payload, size_t length) {
+    if (!isDNSQuery(payload, length)) {
+        return std::nullopt;
+    }
+    
+    // DNS query starts at byte 12
+    size_t offset = 12;
+    std::string domain;
+    
+    while (offset < length) {
+        uint8_t label_length = payload[offset];
+        
+        if (label_length == 0) {
+            // End of domain name
+            break;
+        }
+        
+        if (label_length > 63) {
+            // Compression pointer or invalid
+            break;
+        }
+        
+        offset++;
+        if (offset + label_length > length) break;
+        
+        if (!domain.empty()) {
+            domain += '.';
+        }
+        domain += std::string(reinterpret_cast<const char*>(payload + offset), label_length);
+        offset += label_length;
+    }
+    
+    return domain.empty() ? std::nullopt : std::optional<std::string>(domain);
+}
+
+// ============================================================================
+// QUIC SNI Extractor (simplified)
+// ============================================================================
+
+bool QUICSNIExtractor::isQUICInitial(const uint8_t* payload, size_t length) {
+    if (length < 5) return false;
+    
+    // QUIC long header starts with 1 bit set (form bit)
+    // and the type should be Initial (0x00)
+    uint8_t first_byte = payload[0];
+    
+    // Long header form
+    if ((first_byte & 0x80) == 0) return false;
+    
+    // Check for QUIC version (bytes 1-4)
+    // Common versions: 0x00000001 (v1), 0xff000000+ (drafts)
+    // We'll be lenient here
+    
+    return true;
+}
+
+std::optional<std::string> QUICSNIExtractor::extract(const uint8_t* payload, size_t length) {
+    // QUIC Initial packets contain the TLS Client Hello inside CRYPTO frames
+    // This is complex to parse properly due to QUIC framing
+    // For now, we'll do a simplified search for the SNI extension pattern
+    
+    if (!isQUICInitial(payload, length)) {
+        return std::nullopt;
+    }
+    
+    // Search for TLS Client Hello pattern within the QUIC packet
+    // Look for the handshake type byte followed by SNI extension
+    for (size_t i = 0; i + 50 < length; i++) {
+        if (payload[i] == 0x01) {  // Client Hello handshake type
+            // Try to extract SNI starting from here
+            auto result = SNIExtractor::extract(payload + i - 5, length - i + 5);
+            if (result) return result;
+        }
+    }
+    
+    return std::nullopt;
+}
 
 } // namespace DPI
