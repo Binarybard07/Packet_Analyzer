@@ -165,4 +165,108 @@ void ConnectionTracker::evictOldest() {
 // GlobalConnectionTable Implementation
 // ============================================================================
 
+GlobalConnectionTable::GlobalConnectionTable(size_t num_fps) {
+    trackers_.resize(num_fps, nullptr);
+}
+
+void GlobalConnectionTable::registerTracker(int fp_id, ConnectionTracker* tracker) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    if (fp_id < static_cast<int>(trackers_.size())) {
+        trackers_[fp_id] = tracker;
+    }
+}
+
+GlobalConnectionTable::GlobalStats GlobalConnectionTable::getGlobalStats() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    
+    GlobalStats stats;
+    stats.total_active_connections = 0;
+    stats.total_connections_seen = 0;
+    
+    std::unordered_map<std::string, size_t> domain_counts;
+    
+    for (const auto* tracker : trackers_) {
+        if (!tracker) continue;
+        
+        auto tracker_stats = tracker->getStats();
+        stats.total_active_connections += tracker_stats.active_connections;
+        stats.total_connections_seen += tracker_stats.total_connections_seen;
+        
+        // Collect app distribution
+        tracker->forEach([&](const Connection& conn) {
+            stats.app_distribution[conn.app_type]++;
+            if (!conn.sni.empty()) {
+                domain_counts[conn.sni]++;
+            }
+        });
+    }
+    
+    // Get top domains
+    std::vector<std::pair<std::string, size_t>> domain_vec(
+        domain_counts.begin(), domain_counts.end());
+    
+    std::sort(domain_vec.begin(), domain_vec.end(),
+              [](const auto& a, const auto& b) { return a.second > b.second; });
+    
+    // Take top 20
+    size_t count = std::min(domain_vec.size(), static_cast<size_t>(20));
+    stats.top_domains.assign(domain_vec.begin(), domain_vec.begin() + count);
+    
+    return stats;
+}
+
+std::string GlobalConnectionTable::generateReport() const {
+    auto stats = getGlobalStats();
+    
+    std::ostringstream ss;
+    ss << "\n╔══════════════════════════════════════════════════════════════╗\n";
+    ss << "║               CONNECTION STATISTICS REPORT                    ║\n";
+    ss << "╠══════════════════════════════════════════════════════════════╣\n";
+    
+    ss << "║ Active Connections:     " << std::setw(10) << stats.total_active_connections << "                          ║\n";
+    ss << "║ Total Connections Seen: " << std::setw(10) << stats.total_connections_seen << "                          ║\n";
+    
+    ss << "╠══════════════════════════════════════════════════════════════╣\n";
+    ss << "║                    APPLICATION BREAKDOWN                      ║\n";
+    ss << "╠══════════════════════════════════════════════════════════════╣\n";
+    
+    // Calculate total for percentages
+    size_t total = 0;
+    for (const auto& pair : stats.app_distribution) {
+        total += pair.second;
+    }
+    
+    // Sort by count
+    std::vector<std::pair<AppType, size_t>> sorted_apps(
+        stats.app_distribution.begin(), stats.app_distribution.end());
+    std::sort(sorted_apps.begin(), sorted_apps.end(),
+              [](const auto& a, const auto& b) { return a.second > b.second; });
+    
+    for (const auto& pair : sorted_apps) {
+        double pct = total > 0 ? (100.0 * pair.second / total) : 0;
+        ss << "║ " << std::setw(20) << std::left << appTypeToString(pair.first)
+           << std::setw(10) << std::right << pair.second
+           << " (" << std::fixed << std::setprecision(1) << std::setw(5) << pct << "%)           ║\n";
+    }
+    
+    if (!stats.top_domains.empty()) {
+        ss << "╠══════════════════════════════════════════════════════════════╣\n";
+        ss << "║                      TOP DOMAINS                             ║\n";
+        ss << "╠══════════════════════════════════════════════════════════════╣\n";
+        
+        for (const auto& pair : stats.top_domains) {
+            std::string domain = pair.first;
+            if (domain.length() > 35) {
+                domain = domain.substr(0, 32) + "...";
+            }
+            ss << "║ " << std::setw(40) << std::left << domain
+               << std::setw(10) << std::right << pair.second << "           ║\n";
+        }
+    }
+    
+    ss << "╚══════════════════════════════════════════════════════════════╝\n";
+    
+    return ss.str();
+}
+
 } // namespace DPI
