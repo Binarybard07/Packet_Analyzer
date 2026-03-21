@@ -350,5 +350,292 @@ private:
 
 // =============================================================================
 // DPI Engine
+// =============================================================================
+class DPIEngine {
+public:
+    struct Config {
+        int num_lbs = 2;
+        int fps_per_lb = 2;
+    };
+    
+    DPIEngine(const Config& cfg) : config_(cfg) {
+        int total_fps = cfg.num_lbs * cfg.fps_per_lb;
+        
+        std::cout << "\n";
+        std::cout << "╔══════════════════════════════════════════════════════════════╗\n";
+        std::cout << "║              DPI ENGINE v2.0 (Multi-threaded)                 ║\n";
+        std::cout << "╠══════════════════════════════════════════════════════════════╣\n";
+        std::cout << "║ Load Balancers: " << std::setw(2) << cfg.num_lbs 
+                  << "    FPs per LB: " << std::setw(2) << cfg.fps_per_lb
+                  << "    Total FPs: " << std::setw(2) << total_fps << "     ║\n";
+        std::cout << "╚══════════════════════════════════════════════════════════════╝\n\n";
+        
+        // Create FP threads
+        for (int i = 0; i < total_fps; i++) {
+            fps_.push_back(std::make_unique<FastPath>(i, &rules_, &stats_, &output_queue_));
+        }
+        
+        // Create LB threads, each managing a subset of FPs
+        for (int lb = 0; lb < cfg.num_lbs; lb++) {
+            std::vector<FastPath*> lb_fps;
+            int start = lb * cfg.fps_per_lb;
+            for (int i = 0; i < cfg.fps_per_lb; i++) {
+                lb_fps.push_back(fps_[start + i].get());
+            }
+            lbs_.push_back(std::make_unique<LoadBalancer>(lb, std::move(lb_fps)));
+        }
+    }
+    
+    void blockIP(const std::string& ip) { rules_.blockIP(ip); }
+    void blockApp(const std::string& app) { rules_.blockApp(app); }
+    void blockDomain(const std::string& dom) { rules_.blockDomain(dom); }
+    
+    bool process(const std::string& input_file, const std::string& output_file) {
+        // Open input
+        PcapReader reader;
+        if (!reader.open(input_file)) return false;
+        
+        // Open output
+        std::ofstream output(output_file, std::ios::binary);
+        if (!output.is_open()) {
+            std::cerr << "Cannot open output file\n";
+            return false;
+        }
+        
+        // Write PCAP header
+        const auto& hdr = reader.getGlobalHeader();
+        output.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        
+        // Start all threads
+        for (auto& fp : fps_) fp->start();
+        for (auto& lb : lbs_) lb->start();
+        
+        // Start output writer thread
+        std::atomic<bool> output_running{true};
+        std::thread output_thread([&]() {
+            while (output_running || output_queue_.size() > 0) {
+                auto pkt_opt = output_queue_.pop(50);
+                if (!pkt_opt) continue;
+                
+                PcapPacketHeader phdr;
+                phdr.ts_sec = pkt_opt->ts_sec;
+                phdr.ts_usec = pkt_opt->ts_usec;
+                phdr.incl_len = pkt_opt->data.size();
+                phdr.orig_len = pkt_opt->data.size();
+                
+                output.write(reinterpret_cast<const char*>(&phdr), sizeof(phdr));
+                output.write(reinterpret_cast<const char*>(pkt_opt->data.data()), pkt_opt->data.size());
+            }
+        });
+        
+        // Read and dispatch packets
+        std::cout << "[Reader] Processing packets...\n";
+        RawPacket raw;
+        ParsedPacket parsed;
+        uint32_t pkt_id = 0;
+        
+        while (reader.readNextPacket(raw)) {
+            if (!PacketParser::parse(raw, parsed)) continue;
+            if (!parsed.has_ip || (!parsed.has_tcp && !parsed.has_udp)) continue;
+            
+            // Create packet
+            Packet pkt;
+            pkt.id = pkt_id++;
+            pkt.ts_sec = raw.header.ts_sec;
+            pkt.ts_usec = raw.header.ts_usec;
+            pkt.tcp_flags = parsed.tcp_flags;
+            pkt.data = std::move(raw.data);
+            
+            // Parse 5-tuple
+            auto parseIP = [](const std::string& ip) -> uint32_t {
+                uint32_t result = 0;
+                int octet = 0, shift = 0;
+                for (char c : ip) {
+                    if (c == '.') { result |= (octet << shift); shift += 8; octet = 0; }
+                    else if (c >= '0' && c <= '9') octet = octet * 10 + (c - '0');
+                }
+                return result | (octet << shift);
+            };
+            
+            pkt.tuple.src_ip = parseIP(parsed.src_ip);
+            pkt.tuple.dst_ip = parseIP(parsed.dest_ip);
+            pkt.tuple.src_port = parsed.src_port;
+            pkt.tuple.dst_port = parsed.dest_port;
+            pkt.tuple.protocol = parsed.protocol;
+            
+            // Calculate payload offset
+            pkt.payload_offset = 14;  // Ethernet
+            if (pkt.data.size() > 14) {
+                uint8_t ip_ihl = pkt.data[14] & 0x0F;
+                pkt.payload_offset += ip_ihl * 4;
+                
+                if (parsed.has_tcp && pkt.payload_offset + 12 < pkt.data.size()) {
+                    uint8_t tcp_off = (pkt.data[pkt.payload_offset + 12] >> 4) & 0x0F;
+                    pkt.payload_offset += tcp_off * 4;
+                } else if (parsed.has_udp) {
+                    pkt.payload_offset += 8;
+                }
+                
+                if (pkt.payload_offset < pkt.data.size()) {
+                    pkt.payload_length = pkt.data.size() - pkt.payload_offset;
+                } else {
+                    pkt.payload_length = 0;
+                }
+            }
+            
+            // Update stats
+            stats_.total_packets++;
+            stats_.total_bytes += pkt.data.size();
+            if (parsed.has_tcp) stats_.tcp_packets++;
+            else if (parsed.has_udp) stats_.udp_packets++;
+            
+            // Dispatch to LB (hash-based)
+            FiveTupleHash hasher;
+            size_t lb_idx = hasher(pkt.tuple) % lbs_.size();
+            lbs_[lb_idx]->queue().push(std::move(pkt));
+        }
+        
+        std::cout << "[Reader] Done reading " << pkt_id << " packets\n";
+        reader.close();
+        
+        // Wait for queues to drain
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        
+        // Stop all threads
+        for (auto& lb : lbs_) lb->stop();
+        for (auto& fp : fps_) fp->stop();
+        
+        output_running = false;
+        output_queue_.shutdown();
+        output_thread.join();
+        
+        output.close();
+        
+        // Print report
+        printReport();
+        
+        return true;
+    }
 
-int main() { return 0; }
+private:
+    Config config_;
+    Rules rules_;
+    Stats stats_;
+    TSQueue<Packet> output_queue_;
+    std::vector<std::unique_ptr<FastPath>> fps_;
+    std::vector<std::unique_ptr<LoadBalancer>> lbs_;
+    
+    void printReport() {
+        std::cout << "\n";
+        std::cout << "╔══════════════════════════════════════════════════════════════╗\n";
+        std::cout << "║                      PROCESSING REPORT                        ║\n";
+        std::cout << "╠══════════════════════════════════════════════════════════════╣\n";
+        std::cout << "║ Total Packets:      " << std::setw(12) << stats_.total_packets.load() << "                           ║\n";
+        std::cout << "║ Total Bytes:        " << std::setw(12) << stats_.total_bytes.load() << "                           ║\n";
+        std::cout << "║ TCP Packets:        " << std::setw(12) << stats_.tcp_packets.load() << "                           ║\n";
+        std::cout << "║ UDP Packets:        " << std::setw(12) << stats_.udp_packets.load() << "                           ║\n";
+        std::cout << "╠══════════════════════════════════════════════════════════════╣\n";
+        std::cout << "║ Forwarded:          " << std::setw(12) << stats_.forwarded.load() << "                           ║\n";
+        std::cout << "║ Dropped:            " << std::setw(12) << stats_.dropped.load() << "                           ║\n";
+        
+        // Thread stats
+        std::cout << "╠══════════════════════════════════════════════════════════════╣\n";
+        std::cout << "║ THREAD STATISTICS                                             ║\n";
+        for (size_t i = 0; i < lbs_.size(); i++) {
+            std::cout << "║   LB" << i << " dispatched:   " << std::setw(12) << lbs_[i]->dispatched() << "                           ║\n";
+        }
+        for (size_t i = 0; i < fps_.size(); i++) {
+            std::cout << "║   FP" << i << " processed:    " << std::setw(12) << fps_[i]->processed() << "                           ║\n";
+        }
+        
+        // App distribution
+        std::cout << "╠══════════════════════════════════════════════════════════════╣\n";
+        std::cout << "║                   APPLICATION BREAKDOWN                       ║\n";
+        std::cout << "╠══════════════════════════════════════════════════════════════╣\n";
+        
+        std::lock_guard<std::mutex> lock(stats_.app_mutex);
+        
+        std::vector<std::pair<AppType, uint64_t>> sorted_apps(
+            stats_.app_counts.begin(), stats_.app_counts.end());
+        std::sort(sorted_apps.begin(), sorted_apps.end(),
+                  [](const auto& a, const auto& b) { return a.second > b.second; });
+        
+        uint64_t total = stats_.total_packets.load();
+        for (const auto& [app, count] : sorted_apps) {
+            double pct = total > 0 ? (100.0 * count / total) : 0;
+            int bar = static_cast<int>(pct / 5);
+            std::string bar_str(bar, '#');
+            
+            std::cout << "║ " << std::setw(15) << std::left << appTypeToString(app)
+                      << std::setw(8) << std::right << count
+                      << " " << std::setw(5) << std::fixed << std::setprecision(1) << pct << "% "
+                      << std::setw(20) << std::left << bar_str << "  ║\n";
+        }
+        
+        std::cout << "╚══════════════════════════════════════════════════════════════╝\n";
+        
+        // Detected SNIs
+        if (!stats_.detected_snis.empty()) {
+            std::cout << "\n[Detected Domains/SNIs]\n";
+            for (const auto& [sni, app] : stats_.detected_snis) {
+                std::cout << "  - " << sni << " -> " << appTypeToString(app) << "\n";
+            }
+        }
+    }
+};
+
+// =============================================================================
+// Main
+// =============================================================================
+void printUsage(const char* prog) {
+    std::cout << R"(
+DPI Engine v2.0 - Multi-threaded Deep Packet Inspection
+========================================================
+
+Usage: )" << prog << R"( <input.pcap> <output.pcap> [options]
+
+Options:
+  --block-ip <ip>        Block source IP
+  --block-app <app>      Block application (YouTube, Facebook, etc.)
+  --block-domain <dom>   Block domain (substring match)
+  --lbs <n>              Number of load balancer threads (default: 2)
+  --fps <n>              FP threads per LB (default: 2)
+
+Example:
+  )" << prog << R"( capture.pcap filtered.pcap --block-app YouTube --block-ip 192.168.1.50
+)";
+}
+
+int main(int argc, char* argv[]) {
+    if (argc < 3) {
+        printUsage(argv[0]);
+        return 1;
+    }
+    
+    std::string input = argv[1];
+    std::string output = argv[2];
+    
+    DPIEngine::Config cfg;
+    std::vector<std::string> block_ips, block_apps, block_domains;
+    
+    for (int i = 3; i < argc; i++) {
+        std::string arg = argv[i];
+        if (arg == "--block-ip" && i + 1 < argc) block_ips.push_back(argv[++i]);
+        else if (arg == "--block-app" && i + 1 < argc) block_apps.push_back(argv[++i]);
+        else if (arg == "--block-domain" && i + 1 < argc) block_domains.push_back(argv[++i]);
+        // Thread pool CLI options will be added
+    }
+    
+    DPIEngine engine(cfg);
+    
+    for (const auto& ip : block_ips) engine.blockIP(ip);
+    for (const auto& app : block_apps) engine.blockApp(app);
+    for (const auto& dom : block_domains) engine.blockDomain(dom);
+    
+    if (!engine.process(input, output)) {
+        return 1;
+    }
+    
+    std::cout << "\nOutput written to: " << output << "\n";
+    return 0;
+}
