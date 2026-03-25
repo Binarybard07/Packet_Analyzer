@@ -248,3 +248,403 @@ parsed.has_tcp  = true
 
 **Parsing the Ethernet Header (14 bytes):**
 ```
+Bytes 0-5:   Destination MAC
+Bytes 6-11:  Source MAC
+Bytes 12-13: EtherType (0x0800 = IPv4)
+```
+
+**Parsing the IP Header (20+ bytes):**
+```
+Byte 0:      Version (4 bits) + Header Length (4 bits)
+Byte 8:      TTL (Time To Live)
+Byte 9:      Protocol (6=TCP, 17=UDP)
+Bytes 12-15: Source IP
+Bytes 16-19: Destination IP
+```
+
+**Parsing the TCP Header (20+ bytes):**
+```
+Bytes 0-1:   Source Port
+Bytes 2-3:   Destination Port
+Bytes 4-7:   Sequence Number
+Bytes 8-11:  Acknowledgment Number
+Byte 12:     Data Offset (header length)
+Byte 13:     Flags (SYN, ACK, FIN, etc.)
+```
+
+### Step 4: Create Five-Tuple and Look Up Flow
+
+```cpp
+FiveTuple tuple;
+tuple.src_ip = parseIP(parsed.src_ip);
+tuple.dst_ip = parseIP(parsed.dest_ip);
+tuple.src_port = parsed.src_port;
+tuple.dst_port = parsed.dest_port;
+tuple.protocol = parsed.protocol;
+
+Flow& flow = flows[tuple];  // Get or create
+```
+
+**What happens:**
+- The flow table is a hash map: `FiveTuple → Flow`
+- If this 5-tuple exists, we get the existing flow
+- If not, a new flow is created
+- All packets with the same 5-tuple share the same flow
+
+### Step 5: Extract SNI (Deep Packet Inspection)
+
+```cpp
+// For HTTPS traffic (port 443)
+if (pkt.tuple.dst_port == 443 && pkt.payload_length > 5) {
+    auto sni = SNIExtractor::extract(payload, payload_length);
+    if (sni) {
+        flow.sni = *sni;                    // "www.youtube.com"
+        flow.app_type = sniToAppType(*sni); // AppType::YOUTUBE
+    }
+}
+```
+
+**What happens (in sni_extractor.cpp):**
+
+1. **Check if it's a TLS Client Hello:**
+   ```
+   Byte 0: Content Type = 0x16 (Handshake) ✓
+   Byte 5: Handshake Type = 0x01 (Client Hello) ✓
+   ```
+
+2. **Navigate to Extensions:**
+   ```
+   Skip: Version, Random, Session ID, Cipher Suites, Compression
+   ```
+
+3. **Find SNI Extension (type 0x0000):**
+   ```
+   Extension Type: 0x0000 (SNI)
+   Extension Length: N
+   SNI List Length: M
+   SNI Type: 0x00 (hostname)
+   SNI Length: L
+   SNI Value: "www.youtube.com"  ← FOUND!
+   ```
+
+4. **Map SNI to App Type:**
+   ```cpp
+   // In types.cpp
+   if (sni.find("youtube") != std::string::npos) {
+       return AppType::YOUTUBE;
+   }
+   ```
+
+### Step 6: Check Blocking Rules
+
+```cpp
+if (rules.isBlocked(tuple.src_ip, flow.app_type, flow.sni)) {
+    flow.blocked = true;
+}
+```
+
+**What happens:**
+```cpp
+// Check IP blacklist
+if (blocked_ips.count(src_ip)) return true;
+
+// Check app blacklist
+if (blocked_apps.count(app)) return true;
+
+// Check domain blacklist (substring match)
+for (const auto& dom : blocked_domains) {
+    if (sni.find(dom) != std::string::npos) return true;
+}
+
+return false;
+```
+
+### Step 7: Forward or Drop
+
+```cpp
+if (flow.blocked) {
+    dropped++;
+    // Don't write to output
+} else {
+    forwarded++;
+    // Write packet to output file
+    output.write(packet_header);
+    output.write(packet_data);
+}
+```
+
+### Step 8: Generate Report
+
+After processing all packets:
+```cpp
+// Count apps
+for (const auto& [tuple, flow] : flows) {
+    app_stats[flow.app_type]++;
+}
+
+// Print report
+"YouTube: 150 packets (15%)"
+"Facebook: 80 packets (8%)"
+...
+```
+
+---
+
+## 6. The Journey of a Packet (Multi-threaded Version)
+
+The multi-threaded version (`dpi_mt.cpp`) adds **parallelism** for high performance:
+
+### Architecture Overview
+
+```
+                    ┌─────────────────┐
+                    │  Reader Thread  │
+                    │  (reads PCAP)   │
+                    └────────┬────────┘
+                             │
+              ┌──────────────┴──────────────┐
+              │      hash(5-tuple) % 2      │
+              ▼                             ▼
+    ┌─────────────────┐           ┌─────────────────┐
+    │  LB0 Thread     │           │  LB1 Thread     │
+    │  (Load Balancer)│           │  (Load Balancer)│
+    └────────┬────────┘           └────────┬────────┘
+             │                             │
+      ┌──────┴──────┐               ┌──────┴──────┐
+      │hash % 2     │               │hash % 2     │
+      ▼             ▼               ▼             ▼
+┌──────────┐ ┌──────────┐   ┌──────────┐ ┌──────────┐
+│FP0 Thread│ │FP1 Thread│   │FP2 Thread│ │FP3 Thread│
+│(Fast Path)│ │(Fast Path)│   │(Fast Path)│ │(Fast Path)│
+└─────┬────┘ └─────┬────┘   └─────┬────┘ └─────┬────┘
+      │            │              │            │
+      └────────────┴──────────────┴────────────┘
+                          │
+                          ▼
+              ┌───────────────────────┐
+              │   Output Queue        │
+              └───────────┬───────────┘
+                          │
+                          ▼
+              ┌───────────────────────┐
+              │  Output Writer Thread │
+              │  (writes to PCAP)     │
+              └───────────────────────┘
+```
+
+### Why This Design?
+
+1. **Load Balancers (LBs):** Distribute work across FPs
+2. **Fast Paths (FPs):** Do the actual DPI processing
+3. **Consistent Hashing:** Same 5-tuple always goes to same FP
+
+**Why consistent hashing matters:**
+```
+Connection: 192.168.1.100:54321 → 142.250.185.206:443
+
+Packet 1 (SYN):         hash → FP2
+Packet 2 (SYN-ACK):     hash → FP2  (same FP!)
+Packet 3 (Client Hello): hash → FP2  (same FP!)
+Packet 4 (Data):        hash → FP2  (same FP!)
+
+All packets of this connection go to FP2.
+FP2 can track the flow state correctly.
+```
+
+### Detailed Flow
+
+#### Step 1: Reader Thread
+
+```cpp
+// Main thread reads PCAP
+while (reader.readNextPacket(raw)) {
+    Packet pkt = createPacket(raw);
+    
+    // Hash to select Load Balancer
+    size_t lb_idx = hash(pkt.tuple) % num_lbs;
+    
+    // Push to LB's queue
+    lbs_[lb_idx]->queue().push(pkt);
+}
+```
+
+#### Step 2: Load Balancer Thread
+
+```cpp
+void LoadBalancer::run() {
+    while (running_) {
+        // Pop from my input queue
+        auto pkt = input_queue_.pop();
+        
+        // Hash to select Fast Path
+        size_t fp_idx = hash(pkt.tuple) % num_fps_;
+        
+        // Push to FP's queue
+        fps_[fp_idx]->queue().push(pkt);
+    }
+}
+```
+
+#### Step 3: Fast Path Thread
+
+```cpp
+void FastPath::run() {
+    while (running_) {
+        // Pop from my input queue
+        auto pkt = input_queue_.pop();
+        
+        // Look up flow (each FP has its own flow table)
+        Flow& flow = flows_[pkt.tuple];
+        
+        // Classify (SNI extraction)
+        classifyFlow(pkt, flow);
+        
+        // Check rules
+        if (rules_->isBlocked(pkt.tuple.src_ip, flow.app_type, flow.sni)) {
+            stats_->dropped++;
+        } else {
+            // Forward: push to output queue
+            output_queue_->push(pkt);
+        }
+    }
+}
+```
+
+#### Step 4: Output Writer Thread
+
+```cpp
+void outputThread() {
+    while (running_ || output_queue_.size() > 0) {
+        auto pkt = output_queue_.pop();
+        
+        // Write to output file
+        output_file.write(packet_header);
+        output_file.write(pkt.data);
+    }
+}
+```
+
+### Thread-Safe Queue
+
+The magic that makes multi-threading work:
+
+```cpp
+template<typename T>
+class TSQueue {
+    std::queue<T> queue_;
+    std::mutex mutex_;
+    std::condition_variable not_empty_;
+    std::condition_variable not_full_;
+    
+    void push(T item) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        queue_.push(item);
+        not_empty_.notify_one();  // Wake up waiting consumer
+    }
+    
+    T pop() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        not_empty_.wait(lock, [&]{ return !queue_.empty(); });
+        T item = queue_.front();
+        queue_.pop();
+        return item;
+    }
+};
+```
+
+**How it works:**
+- `push()`: Producer adds item, signals waiting consumers
+- `pop()`: Consumer waits until item available, then takes it
+- `mutex`: Only one thread can access at a time
+- `condition_variable`: Efficient waiting (no busy-loop)
+
+---
+
+## 7. Deep Dive: Each Component
+
+### pcap_reader.h / pcap_reader.cpp
+
+**Purpose:** Read network captures saved by Wireshark
+
+**Key structures:**
+```cpp
+struct PcapGlobalHeader {
+    uint32_t magic_number;   // 0xa1b2c3d4 identifies PCAP
+    uint16_t version_major;  // Usually 2
+    uint16_t version_minor;  // Usually 4
+    uint32_t snaplen;        // Max packet size captured
+    uint32_t network;        // 1 = Ethernet
+};
+
+struct PcapPacketHeader {
+    uint32_t ts_sec;         // Timestamp (seconds)
+    uint32_t ts_usec;        // Timestamp (microseconds)
+    uint32_t incl_len;       // Bytes saved in file
+    uint32_t orig_len;       // Original packet size
+};
+```
+
+**Key functions:**
+- `open(filename)`: Open PCAP, validate header
+- `readNextPacket(raw)`: Read next packet into buffer
+- `close()`: Clean up
+
+### packet_parser.h / packet_parser.cpp
+
+**Purpose:** Extract protocol fields from raw bytes
+
+**Key function:**
+```cpp
+bool PacketParser::parse(const RawPacket& raw, ParsedPacket& parsed) {
+    parseEthernet(...);  // Extract MACs, EtherType
+    parseIPv4(...);      // Extract IPs, protocol, TTL
+    parseTCP(...);       // Extract ports, flags, seq numbers
+    // OR
+    parseUDP(...);       // Extract ports
+}
+```
+
+**Important concepts:**
+
+*Network Byte Order:* Network protocols use big-endian (most significant byte first). Your computer might use little-endian. We use `ntohs()` and `ntohl()` to convert:
+```cpp
+// ntohs = Network TO Host Short (16-bit)
+uint16_t port = ntohs(*(uint16_t*)(data + offset));
+
+// ntohl = Network TO Host Long (32-bit)
+uint32_t seq = ntohl(*(uint32_t*)(data + offset));
+```
+
+### sni_extractor.h / sni_extractor.cpp
+
+**Purpose:** Extract domain names from TLS and HTTP
+
+**For TLS (HTTPS):**
+```cpp
+std::optional<std::string> SNIExtractor::extract(
+    const uint8_t* payload, 
+    size_t length
+) {
+    // 1. Verify TLS record header
+    // 2. Verify Client Hello handshake
+    // 3. Skip to extensions
+    // 4. Find SNI extension (type 0x0000)
+    // 5. Extract hostname string
+}
+```
+
+**For HTTP:**
+```cpp
+std::optional<std::string> HTTPHostExtractor::extract(
+    const uint8_t* payload,
+    size_t length
+) {
+    // 1. Verify HTTP request (GET, POST, etc.)
+    // 2. Search for "Host: " header
+    // 3. Extract value until newline
+}
+```
+
+### types.h / types.cpp
+
+**Purpose:** Define data structures used throughout
