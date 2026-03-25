@@ -648,3 +648,303 @@ std::optional<std::string> HTTPHostExtractor::extract(
 ### types.h / types.cpp
 
 **Purpose:** Define data structures used throughout
+
+**FiveTuple:**
+```cpp
+struct FiveTuple {
+    uint32_t src_ip;
+    uint32_t dst_ip;
+    uint16_t src_port;
+    uint16_t dst_port;
+    uint8_t  protocol;
+    
+    bool operator==(const FiveTuple& other) const;
+};
+```
+
+**AppType:**
+```cpp
+enum class AppType {
+    UNKNOWN,
+    HTTP,
+    HTTPS,
+    DNS,
+    GOOGLE,
+    YOUTUBE,
+    FACEBOOK,
+    // ... more apps
+};
+```
+
+**sniToAppType function:**
+```cpp
+AppType sniToAppType(const std::string& sni) {
+    if (sni.find("youtube") != std::string::npos) 
+        return AppType::YOUTUBE;
+    if (sni.find("facebook") != std::string::npos) 
+        return AppType::FACEBOOK;
+    // ... more patterns
+}
+```
+
+---
+
+## 8. How SNI Extraction Works
+
+### The TLS Handshake
+
+When you visit `https://www.youtube.com`:
+
+```
+┌──────────┐                              ┌──────────┐
+│  Browser │                              │  Server  │
+└────┬─────┘                              └────┬─────┘
+     │                                         │
+     │ ──── Client Hello ─────────────────────►│
+     │      (includes SNI: www.youtube.com)    │
+     │                                         │
+     │ ◄─── Server Hello ───────────────────── │
+     │      (includes certificate)             │
+     │                                         │
+     │ ──── Key Exchange ─────────────────────►│
+     │                                         │
+     │ ◄═══ Encrypted Data ══════════════════► │
+     │      (from here on, everything is       │
+     │       encrypted - we can't see it)      │
+```
+
+**We can only extract SNI from the Client Hello!**
+
+### TLS Client Hello Structure
+
+```
+Byte 0:     Content Type = 0x16 (Handshake)
+Bytes 1-2:  Version = 0x0301 (TLS 1.0)
+Bytes 3-4:  Record Length
+
+-- Handshake Layer --
+Byte 5:     Handshake Type = 0x01 (Client Hello)
+Bytes 6-8:  Handshake Length
+
+-- Client Hello Body --
+Bytes 9-10:  Client Version
+Bytes 11-42: Random (32 bytes)
+Byte 43:     Session ID Length (N)
+Bytes 44 to 44+N: Session ID
+... Cipher Suites ...
+... Compression Methods ...
+
+-- Extensions --
+Bytes X-X+1: Extensions Length
+For each extension:
+    Bytes: Extension Type (2)
+    Bytes: Extension Length (2)
+    Bytes: Extension Data
+
+-- SNI Extension (Type 0x0000) --
+Extension Type: 0x0000
+Extension Length: L
+  SNI List Length: M
+  SNI Type: 0x00 (hostname)
+  SNI Length: K
+  SNI Value: "www.youtube.com" ← THE GOAL!
+```
+
+### Our Extraction Code (Simplified)
+
+```cpp
+std::optional<std::string> SNIExtractor::extract(
+    const uint8_t* payload, size_t length
+) {
+    // Check TLS record header
+    if (payload[0] != 0x16) return std::nullopt;  // Not handshake
+    if (payload[5] != 0x01) return std::nullopt;  // Not Client Hello
+    
+    size_t offset = 43;  // Skip to session ID
+    
+    // Skip Session ID
+    uint8_t session_len = payload[offset];
+    offset += 1 + session_len;
+    
+    // Skip Cipher Suites
+    uint16_t cipher_len = readUint16BE(payload + offset);
+    offset += 2 + cipher_len;
+    
+    // Skip Compression Methods
+    uint8_t comp_len = payload[offset];
+    offset += 1 + comp_len;
+    
+    // Read Extensions Length
+    uint16_t ext_len = readUint16BE(payload + offset);
+    offset += 2;
+    
+    // Search for SNI extension
+    size_t ext_end = offset + ext_len;
+    while (offset + 4 <= ext_end) {
+        uint16_t ext_type = readUint16BE(payload + offset);
+        uint16_t ext_data_len = readUint16BE(payload + offset + 2);
+        offset += 4;
+        
+        if (ext_type == 0x0000) {  // SNI!
+            // Parse SNI structure
+            uint16_t sni_len = readUint16BE(payload + offset + 3);
+            return std::string(
+                (char*)(payload + offset + 5), 
+                sni_len
+            );
+        }
+        
+        offset += ext_data_len;
+    }
+    
+    return std::nullopt;  // SNI not found
+}
+```
+
+---
+
+## 9. How Blocking Works
+
+### Rule Types
+
+| Rule Type | Example | What it Blocks |
+|-----------|---------|----------------|
+| IP | `192.168.1.50` | All traffic from this source |
+| App | `YouTube` | All YouTube connections |
+| Domain | `tiktok` | Any SNI containing "tiktok" |
+
+### The Blocking Flow
+
+```
+Packet arrives
+      │
+      ▼
+┌─────────────────────────────────┐
+│ Is source IP in blocked list?  │──Yes──► DROP
+└───────────────┬─────────────────┘
+                │No
+                ▼
+┌─────────────────────────────────┐
+│ Is app type in blocked list?   │──Yes──► DROP
+└───────────────┬─────────────────┘
+                │No
+                ▼
+┌─────────────────────────────────┐
+│ Does SNI match blocked domain? │──Yes──► DROP
+└───────────────┬─────────────────┘
+                │No
+                ▼
+            FORWARD
+```
+
+### Flow-Based Blocking
+
+**Important:** We block at the *flow* level, not packet level.
+
+```
+Connection to YouTube:
+  Packet 1 (SYN)           → No SNI yet, FORWARD
+  Packet 2 (SYN-ACK)       → No SNI yet, FORWARD  
+  Packet 3 (ACK)           → No SNI yet, FORWARD
+  Packet 4 (Client Hello)  → SNI: www.youtube.com
+                           → App: YOUTUBE (blocked!)
+                           → Mark flow as BLOCKED
+                           → DROP this packet
+  Packet 5 (Data)          → Flow is BLOCKED → DROP
+  Packet 6 (Data)          → Flow is BLOCKED → DROP
+  ...all subsequent packets → DROP
+```
+
+**Why this approach?**
+- We can't identify the app until we see the Client Hello
+- Once identified, we block all future packets of that flow
+- The connection will fail/timeout on the client
+
+---
+
+## 10. Building and Running
+
+### Prerequisites
+
+- **macOS/Linux** with C++17 compiler
+- **g++** or **clang++**
+- No external libraries needed!
+
+### Build Commands
+
+**Simple Version:**
+```bash
+g++ -std=c++17 -O2 -I include -o dpi_simple \
+    src/main_working.cpp \
+    src/pcap_reader.cpp \
+    src/packet_parser.cpp \
+    src/sni_extractor.cpp \
+    src/types.cpp
+```
+
+**Multi-threaded Version:**
+```bash
+g++ -std=c++17 -pthread -O2 -I include -o dpi_engine \
+    src/dpi_mt.cpp \
+    src/pcap_reader.cpp \
+    src/packet_parser.cpp \
+    src/sni_extractor.cpp \
+    src/types.cpp
+```
+
+### Running
+
+**Basic usage:**
+```bash
+./dpi_engine test_dpi.pcap output.pcap
+```
+
+**With blocking:**
+```bash
+./dpi_engine test_dpi.pcap output.pcap \
+    --block-app YouTube \
+    --block-app TikTok \
+    --block-ip 192.168.1.50 \
+    --block-domain facebook
+```
+
+**Configure threads (multi-threaded only):**
+```bash
+./dpi_engine input.pcap output.pcap --lbs 4 --fps 4
+# Creates 4 LB threads × 4 FP threads = 16 processing threads
+```
+
+### Creating Test Data
+
+```bash
+python3 generate_test_pcap.py
+# Creates test_dpi.pcap with sample traffic
+```
+
+---
+
+## 11. Understanding the Output
+
+### Sample Output
+
+```
+╔══════════════════════════════════════════════════════════════╗
+║              DPI ENGINE v2.0 (Multi-threaded)                 ║
+╠══════════════════════════════════════════════════════════════╣
+║ Load Balancers:  2    FPs per LB:  2    Total FPs:  4        ║
+╚══════════════════════════════════════════════════════════════╝
+
+[Rules] Blocked app: YouTube
+[Rules] Blocked IP: 192.168.1.50
+
+[Reader] Processing packets...
+[Reader] Done reading 77 packets
+
+╔══════════════════════════════════════════════════════════════╗
+║                      PROCESSING REPORT                        ║
+╠══════════════════════════════════════════════════════════════╣
+║ Total Packets:                77                              ║
+║ Total Bytes:                5738                              ║
+║ TCP Packets:                  73                              ║
+║ UDP Packets:                   4                              ║
+╠══════════════════════════════════════════════════════════════╣
