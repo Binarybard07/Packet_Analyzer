@@ -948,3 +948,100 @@ python3 generate_test_pcap.py
 ║ TCP Packets:                  73                              ║
 ║ UDP Packets:                   4                              ║
 ╠══════════════════════════════════════════════════════════════╣
+║ Forwarded:                    69                              ║
+║ Dropped:                       8                              ║
+╠══════════════════════════════════════════════════════════════╣
+║ THREAD STATISTICS                                             ║
+║   LB0 dispatched:             53                              ║
+║   LB1 dispatched:             24                              ║
+║   FP0 processed:              53                              ║
+║   FP1 processed:               0                              ║
+║   FP2 processed:               0                              ║
+║   FP3 processed:              24                              ║
+╠══════════════════════════════════════════════════════════════╣
+║                   APPLICATION BREAKDOWN                       ║
+╠══════════════════════════════════════════════════════════════╣
+║ HTTPS                39  50.6% ##########                     ║
+║ Unknown              16  20.8% ####                           ║
+║ YouTube               4   5.2% # (BLOCKED)                    ║
+║ DNS                   4   5.2% #                              ║
+║ Facebook              3   3.9%                                ║
+║ ...                                                           ║
+╚══════════════════════════════════════════════════════════════╝
+
+[Detected Domains/SNIs]
+  - www.youtube.com -> YouTube
+  - www.facebook.com -> Facebook
+  - www.google.com -> Google
+  - github.com -> GitHub
+  ...
+```
+
+### What Each Section Means
+
+| Section | Meaning |
+|---------|---------|
+| Configuration | Number of threads created |
+| Rules | Which blocking rules are active |
+| Total Packets | Packets read from input file |
+| Forwarded | Packets written to output file |
+| Dropped | Packets blocked (not written) |
+| Thread Statistics | Work distribution across threads |
+| Application Breakdown | Traffic classification results |
+| Detected SNIs | Actual domain names found |
+
+---
+
+## 12. Extending the Project
+
+### Ideas for Improvement
+
+1. **Add More App Signatures**
+   ```cpp
+   // In types.cpp
+   if (sni.find("twitch") != std::string::npos)
+       return AppType::TWITCH;
+   ```
+
+2. **Add Bandwidth Throttling**
+   ```cpp
+   // Instead of DROP, delay packets
+   if (shouldThrottle(flow)) {
+       std::this_thread::sleep_for(10ms);
+   }
+   ```
+
+3. **Add Live Statistics Dashboard**
+   ```cpp
+   // Separate thread printing stats every second
+   void statsThread() {
+       while (running) {
+           printStats();
+           sleep(1);
+       }
+   }
+   ```
+
+4. **Add QUIC/HTTP3 Support**
+   - QUIC uses UDP on port 443
+   - SNI is in the Initial packet (encrypted differently)
+
+5. **Add Persistent Rules**
+   - Save rules to file
+   - Load on startup
+
+---
+
+## Summary
+
+This DPI engine demonstrates:
+
+1. **Network Protocol Parsing** - Understanding packet structure
+2. **Deep Packet Inspection** - Looking inside encrypted connections
+3. **Flow Tracking** - Managing stateful connections
+4. **Multi-threaded Architecture** - Scaling with thread pools
+5. **Producer-Consumer Pattern** - Thread-safe queues
+
+The key insight is that even HTTPS traffic leaks the destination domain in the TLS handshake, allowing network operators to identify and control application usage.
+
+---
