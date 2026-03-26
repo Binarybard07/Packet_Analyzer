@@ -92,9 +92,7 @@ Example:
 )";
 }
 
-// Prototype test harness
 int main(int argc, char* argv[]) {
-    // std::cout << "[DEBUG] Initializing prototype engine...\n";
     if (argc < 3) {
         printUsage(argv[0]);
         return 1;
